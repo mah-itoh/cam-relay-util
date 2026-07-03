@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>QRスキャナー</title>
+<style>
+  :root { --accent:#4f7cff; --success:#2ecc71; --danger:#e74c3c; --surface:#1a1d27; --surface2:#22263a; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, 'Hiragino Sans', sans-serif; background:#0f1117; color:#eee; margin:0; padding:16px; }
+  h1 { font-size:16px; margin-bottom:12px; }
+  video { width:100%; max-width:420px; background:#000; border-radius:12px; display:block; margin-bottom:12px; }
+  #counter { font-size:20px; font-weight:900; color:var(--accent); margin-bottom:4px; }
+  #lastScan { font-size:12px; color:#8891aa; margin-bottom:14px; word-break:break-all; min-height:16px; }
+  .btn-row { display:flex; gap:10px; margin-bottom:14px; }
+  button { padding:16px; font-size:16px; border-radius:10px; border:none; font-weight:bold; cursor:pointer; }
+  #finishBtn { flex:2; background:var(--accent); color:#fff; }
+  #undoBtn { flex:1; background:var(--surface2); color:#eee; }
+  #startBtn { width:100%; background:var(--accent); color:#fff; margin-bottom:14px; }
+  #status { display:none; white-space: pre-wrap; background:#222; padding:10px; border-radius:8px; font-size:11px; margin-top:14px; line-height:1.5; color:#8891aa; }
+  .flash { position:fixed; inset:0; background:var(--success); opacity:0; pointer-events:none; transition:opacity .15s; }
+  .flash.show { opacity:.35; }
+</style>
+</head>
+<body>
+  <div class="flash" id="flash"></div>
+  <h1>📷 QRコード読み取り</h1>
+  <div id="counter">読み取り済み: 0件</div>
+  <div id="lastScan"></div>
+
+  <button id="startBtn">カメラを起動する</button>
+  <video id="video" playsinline autoplay muted style="display:none;"></video>
+  <canvas id="canvas" style="display:none;"></canvas>
+
+  <div class="btn-row" id="actionRow" style="display:none;">
+    <button id="undoBtn">取消(直前の1件)</button>
+    <button id="finishBtn">読み取り完了 → 戻る</button>
+  </div>
+
+  <div id="status"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script>
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const counterEl = document.getElementById('counter');
+  const lastScanEl = document.getElementById('lastScan');
+  const flashEl = document.getElementById('flash');
+  const statusEl = document.getElementById('status');
+
+  const params = new URLSearchParams(location.search);
+  const returnOrigin = params.get('returnOrigin') || '*';
+  const debug = params.get('debug') === '1';
+  if (debug) statusEl.style.display = 'block';
+
+  let scanning = false;
+  let scannedList = [];
+  let currentlyInFrame = null; // 直前のフレームで検出していた値（連続認識の二重カウント防止用）
+
+  function log(msg) { if (debug) statusEl.textContent += '\n' + msg; }
+
+  function updateCounter() {
+    counterEl.textContent = '読み取り済み: ' + scannedList.length + '件';
+    document.getElementById('actionRow').style.display = scannedList.length > 0 ? 'flex' : 'none';
+  }
+
+  function flash() {
+    flashEl.classList.add('show');
+    setTimeout(() => flashEl.classList.remove('show'), 150);
+    if (navigator.vibrate) navigator.vibrate(60);
+  }
+
+  document.getElementById('startBtn').addEventListener('click', startCamera);
+  document.getElementById('undoBtn').addEventListener('click', () => {
+    scannedList.pop();
+    updateCounter();
+  });
+  document.getElementById('finishBtn').addEventListener('click', finishAndSend);
+
+  function finishAndSend() {
+    const payload = { type: 'qr-scan-result', ok: true, data: scannedList.slice(), ts: Date.now() };
+    if (window.opener) {
+      window.opener.postMessage(payload, returnOrigin);
+      log('✅ postMessage送信: ' + JSON.stringify(payload));
+      stopCamera();
+      document.body.innerHTML = '<h1 style="text-align:center;margin-top:80px;">✓ 送信しました</h1>';
+      setTimeout(() => window.close(), 800);
+    } else {
+      log('❌ window.opener がありません。ポップアップ経由で開いてください。');
+    }
+  }
+
+  function stopCamera() {
+    scanning = false;
+    const stream = video.srcObject;
+    if (stream) stream.getTracks().forEach(t => t.stop());
+  }
+
+  async function startCamera() {
+    log('--- カメラ起動を試みます ---');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      log('❌ getUserMediaが存在しません。');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false
+      });
+      log('✅ getUserMedia成功。');
+      video.srcObject = stream;
+      video.style.display = 'block';
+      document.getElementById('startBtn').style.display = 'none';
+      await video.play();
+      scanning = true;
+      requestAnimationFrame(tick);
+    } catch (err) {
+      log('❌ getUserMedia失敗: ' + err.name + ' - ' + err.message);
+    }
+  }
+
+  function tick() {
+    if (!scanning) return;
+    if (video.readyState === video.HAVE_ENOUGH_DATA) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const code = typeof jsQR === 'function' ? jsQR(imageData.data, imageData.width, imageData.height) : null;
+      const value = code ? code.data : null;
+      // このセッション（ポップアップを開いてから閉じるまで）で同じ内容は一度しかカウントしない。
+      // 枠外に外して再度映しても、同じQRであれば再カウントされない。
+      if (value && !scannedList.includes(value)) {
+        scannedList.push(value);
+        lastScanEl.textContent = '最後に読み取った内容: ' + value;
+        updateCounter();
+        flash();
+        log('✅ 読み取り: ' + value);
+      } else if (value && value !== currentlyInFrame) {
+        log('⚠️ 重複のためスキップ: ' + value);
+      }
+      currentlyInFrame = value;
+    }
+    requestAnimationFrame(tick);
+  }
+
+  window.addEventListener('load', () => {
+    log('location.origin: ' + location.origin);
+    log('returnOrigin: ' + returnOrigin);
+    log('window.opener: ' + (window.opener ? 'あり' : 'なし'));
+  });
+</script>
+</body>
+</html>
